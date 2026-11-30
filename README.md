@@ -238,6 +238,12 @@ int mp3dec_load_cb(mp3dec_t *dec, mp3dec_io_t *io, uint8_t *buf, size_t buf_size
 /* iterate through frames */
 int mp3dec_iterate_buf(const uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB callback, void *user_data);
 int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB callback, void *user_data);
+/* full media audit: ordered list of audio frames, tags and unexplained byte ranges covering the whole input */
+int mp3dec_iterate_regions_buf(const uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data);
+int mp3dec_iterate_regions_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data);
+int mp3dec_region_list_init(mp3dec_region_list_t *list);
+int mp3dec_region_list_cb(void *user_data, const mp3dec_region_info_t *region);
+void mp3dec_region_list_free(mp3dec_region_list_t *list);
 /* streaming decoder with seeking capability */
 int mp3dec_ex_open_buf(mp3dec_ex_t *dec, const uint8_t *buf, size_t buf_size, int seek_method);
 int mp3dec_ex_open_cb(mp3dec_ex_t *dec, mp3dec_io_t *io, int seek_method);
@@ -307,6 +313,55 @@ Example of file decoding with seek capability:
         }
     }
 ```
+
+## Media audit: full region list
+
+Where ``mp3dec_iterate_*`` only reports playable frame positions, the region
+audit accounts for **every byte** of the input in file order. Each emitted
+region has an exact byte range (``offset``/``size``), and consecutive regions
+tile the whole scanned range without gaps or overlaps, so the partition can
+reconstruct the input.
+
+Three region kinds are reported (``mp3dec_region_info_t::type``):
+
+- ``MP3D_REGION_AUDIO``: one MPEG audio frame. It carries the nominal sample
+  range (``samples_nominal_start``/``samples_nominal_end``, channels included,
+  contiguous across frames), the samples actually produced by decoding
+  (``decoded_samples``) and an ``audio_status`` of ``MP3D_AUDIO_DECODED`` or
+  ``MP3D_AUDIO_UNDECODABLE`` (a valid frame that yields no audio, e.g. an
+  early frame whose bit reservoir is not filled yet). A first frame carrying
+  a Xing/Info VBR tag additionally sets ``MP3D_REGION_FLAG_VBRTAG`` while
+  remaining an audio region.
+- ``MP3D_REGION_TAG``: metadata, with ``tag_type`` distinguishing leading
+  ID3v2 and trailing ID3v1, TAG+ and APEv2.
+- ``MP3D_REGION_UNKNOWN``: unexplained bytes (padding, garbage, false syncs),
+  coalesced into runs.
+
+The buffer and callback entry points produce identical region semantics; in
+callback mode chunked reads only move the IO window, every offset stays an
+absolute stream position and byte ownership is unchanged. Returning non-zero
+from the callback stops the scan early: that value is propagated and the
+regions emitted so far cover exactly the confirmed prefix. The
+``mp3dec_region_list_*`` helpers are an optional adapter that collects the
+callback stream into a heap array and records ``scanned_size`` (equal to the
+input size on a full scan, smaller on an early stop).
+
+```c
+    mp3dec_region_list_t list;
+    mp3dec_region_list_init(&list);
+    int ret = mp3dec_iterate_regions_buf(buf, buf_size, mp3dec_region_list_cb, &list);
+    if (ret) { /* IO error, or the non-zero value your own callback returned */ }
+    for (size_t i = 0; i < list.num_regions; i++)
+    {
+        const mp3dec_region_info_t *r = &list.regions[i];
+        /* r->offset/r->size, r->type, and for audio: nominal range + decode status */
+    }
+    mp3dec_region_list_free(&list);
+```
+
+This is a read-only audit: ``mp3dec_iterate_*`` frame traversal and the
+``mp3dec_ex_*`` playback/seek index keep their existing positions and sample
+semantics.
 
 ## Bindings
 

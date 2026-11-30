@@ -74,6 +74,55 @@ typedef struct
     size_t num_frames, capacity;
 } mp3dec_index_t;
 
+/* region types reported by the mp3dec_iterate_regions_* audit functions */
+#define MP3D_REGION_UNKNOWN 0   /* unexplained bytes: padding, garbage or any data the parser can not account for */
+#define MP3D_REGION_AUDIO   1   /* one MPEG audio frame, see audio_status and the nominal sample range */
+#define MP3D_REGION_TAG     2   /* metadata tag (ID3v2/ID3v1/APEv2, see tag_type) */
+
+/* tag types for MP3D_REGION_TAG regions */
+#define MP3D_TAG_ID3V2      0   /* leading ID3v2 tag (including an optional footer) */
+#define MP3D_TAG_ID3V1      1   /* trailing 128-byte ID3v1 tag starting with "TAG" */
+#define MP3D_TAG_ID3V1_PLUS 2   /* trailing 227-byte TAG+ extension */
+#define MP3D_TAG_APEV2      3   /* trailing APEv2 tag (including its footer) */
+
+/* decode status of an MP3D_REGION_AUDIO region */
+#define MP3D_AUDIO_DECODED     0 /* frame decoded, decoded_samples carries the produced samples */
+#define MP3D_AUDIO_UNDECODABLE 1 /* frame header and length are valid, but no audio can be decoded (e.g. missing bit reservoir) */
+
+/* region flag bits */
+#define MP3D_REGION_FLAG_VBRTAG 1 /* first frame carries a Xing/Info VBR tag (it is still reported as an audio region) */
+
+typedef struct
+{
+    int type;          /* MP3D_REGION_* */
+    uint64_t offset;   /* first byte of the region, relative to the start of the input stream */
+    uint64_t size;     /* region size in bytes; regions tile the whole scanned byte range without gaps or overlaps */
+    /* fields below are only meaningful for MP3D_REGION_AUDIO */
+    int audio_status;  /* MP3D_AUDIO_*: whether the frame actually produced decodable audio */
+    int region_flags;  /* MP3D_REGION_FLAG_* bit combination, 0 for non-audio regions */
+    uint64_t samples_nominal_start; /* first nominal sample (channels included) covered by this frame */
+    uint64_t samples_nominal_end;   /* one past the last nominal sample (channels included) */
+    uint64_t decoded_samples;       /* samples (channels included) actually produced by decoding, 0 when undecodable */
+    mp3dec_frame_info_t frame_info; /* frame metadata as mp3dec_decode_frame() reports it */
+    /* fields below are only meaningful for MP3D_REGION_TAG */
+    int tag_type;      /* MP3D_TAG_* */
+} mp3dec_region_info_t;
+
+/* Called for every region in file order. Returning non-zero stops the scan early and that value is
+   propagated to the caller; the already emitted regions then cover exactly [0, scanned_size). */
+typedef int (*MP3D_REGION_CB)(void *user_data, const mp3dec_region_info_t *region);
+
+/* Optional collector adapter around MP3D_REGION_CB: builds a heap array of regions.
+   On early scan termination scanned_size holds the extent of the confirmed byte range, which may be
+   smaller than the input size; on a full scan it equals the whole input size. The array must be
+   released with mp3dec_region_list_free(). */
+typedef struct
+{
+    mp3dec_region_info_t *regions;
+    size_t num_regions, capacity;
+    uint64_t scanned_size;
+} mp3dec_region_list_t;
+
 typedef size_t (*MP3D_READ_CB)(void *buf, size_t size, void *user_data);
 typedef int (*MP3D_SEEK_CB)(uint64_t position, void *user_data);
 
@@ -117,6 +166,12 @@ int mp3dec_load_cb(mp3dec_t *dec, mp3dec_io_t *io, uint8_t *buf, size_t buf_size
 /* iterate through frames */
 int mp3dec_iterate_buf(const uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB callback, void *user_data);
 int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERATE_CB callback, void *user_data);
+/* full media audit: ordered list of audio frames, tags and unexplained byte ranges covering the whole input */
+int mp3dec_iterate_regions_buf(const uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data);
+int mp3dec_iterate_regions_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data);
+int mp3dec_region_list_init(mp3dec_region_list_t *list);
+int mp3dec_region_list_cb(void *user_data, const mp3dec_region_info_t *region);
+void mp3dec_region_list_free(mp3dec_region_list_t *list);
 /* streaming decoder with seeking capability */
 int mp3dec_ex_open_buf(mp3dec_ex_t *dec, const uint8_t *buf, size_t buf_size, int flags);
 int mp3dec_ex_open_cb(mp3dec_ex_t *dec, mp3dec_io_t *io, int flags);
@@ -672,6 +727,376 @@ int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERA
         }
     } while (1);
     return 0;
+}
+
+/* ===== full media audit: ordered audio/tag/unknown region list ===== */
+
+typedef struct
+{
+    uint64_t offset, size;
+    int tag_type;
+} mp3dec_tail_tag_t;
+
+typedef struct
+{
+    MP3D_REGION_CB callback;
+    void *user_data;
+    mp3dec_t dec;
+    uint64_t pos;           /* absolute stream offset of the next byte to account for */
+    uint64_t scanned_size;  /* all bytes up to this offset have been classified or queued as unknown */
+    uint64_t sample_pos;    /* nominal sample cursor, channels included */
+    uint64_t pending_start; /* start of the currently open unexplained-byte run */
+    int have_pending;       /* whether an unexplained-byte run is open */
+} mp3dec_region_scan_t;
+
+static int mp3dec_region_flush_pending(mp3dec_region_scan_t *s)
+{
+    mp3dec_region_info_t region;
+    int ret;
+    if (!s->have_pending)
+        return 0;
+    memset(&region, 0, sizeof(region));
+    region.type = MP3D_REGION_UNKNOWN;
+    region.offset = s->pending_start;
+    region.size = s->pos - s->pending_start;
+    s->have_pending = 0;
+    ret = s->callback(s->user_data, &region);
+    if (ret)
+        return ret;
+    return 0;
+}
+
+static int mp3dec_region_emit_tag(mp3dec_region_scan_t *s, uint64_t offset, uint64_t size, int tag_type)
+{
+    mp3dec_region_info_t region;
+    int ret = mp3dec_region_flush_pending(s);
+    if (ret)
+        return ret;
+    memset(&region, 0, sizeof(region));
+    region.type = MP3D_REGION_TAG;
+    region.offset = offset;
+    region.size = size;
+    region.tag_type = tag_type;
+    s->pos = offset + size;
+    s->scanned_size = s->pos;
+    return s->callback(s->user_data, &region);
+}
+
+static int mp3dec_region_emit_audio(mp3dec_region_scan_t *s, const uint8_t *hdr, int frame_size, int avail_bytes)
+{
+    mp3dec_region_info_t region;
+    mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    uint32_t vbr_frames;
+    int delay, padding, samples, nominal, vbr_tag, ret;
+    ret = mp3dec_region_flush_pending(s);
+    if (ret)
+        return ret;
+    memset(&region, 0, sizeof(region));
+    region.type = MP3D_REGION_AUDIO;
+    region.offset = s->pos;
+    region.size = (uint64_t)frame_size;
+    samples = mp3dec_decode_frame(&s->dec, hdr, avail_bytes, pcm, &region.frame_info);
+    if (samples > 0)
+    {
+        region.audio_status = MP3D_AUDIO_DECODED;
+        region.decoded_samples = (uint64_t)samples*(uint64_t)region.frame_info.channels;
+    } else
+    {
+        region.audio_status = MP3D_AUDIO_UNDECODABLE;
+        region.decoded_samples = 0;
+    }
+    /* every frame owns its nominal sample slot, so the nominal timeline stays contiguous */
+    nominal = hdr_frame_samples(hdr)*region.frame_info.channels;
+    region.samples_nominal_start = s->sample_pos;
+    region.samples_nominal_end = s->sample_pos + (uint64_t)nominal;
+    s->sample_pos += (uint64_t)nominal;
+    vbr_tag = mp3dec_check_vbrtag(hdr, frame_size, &vbr_frames, &delay, &padding);
+    if (vbr_tag)
+        region.region_flags |= MP3D_REGION_FLAG_VBRTAG;
+    s->pos += (uint64_t)frame_size;
+    s->scanned_size = s->pos;
+    return s->callback(s->user_data, &region);
+}
+
+/* Parses metadata tags at the end of a buffer, using the same signatures and guards as
+   mp3dec_skip_id3v1(). Returns the number of bytes not covered by trailing tags; the
+   discovered tags are returned in ascending file order. */
+static size_t mp3dec_region_parse_tail(const uint8_t *buf, size_t buf_size, uint64_t base, mp3dec_tail_tag_t *tags, int *num_tags)
+{
+    size_t p = buf_size;
+    int n = 0, i, j;
+#ifndef MINIMP3_NOSKIP_ID3V1
+    if (p >= 128 && !memcmp(buf + p - 128, "TAG", 3))
+    {
+        p -= 128;
+        tags[n].offset = base + p; tags[n].size = 128; tags[n].tag_type = MP3D_TAG_ID3V1; n++;
+        if (p >= 227 && !memcmp(buf + p - 227, "TAG+", 4))
+        {
+            p -= 227;
+            tags[n].offset = base + p; tags[n].size = 227; tags[n].tag_type = MP3D_TAG_ID3V1_PLUS; n++;
+        }
+    }
+#endif /* MINIMP3_NOSKIP_ID3V1 */
+#ifndef MINIMP3_NOSKIP_APEV2
+    if (p > 32 && !memcmp(buf + p - 32, "APETAGEX", 8))
+    {
+        const uint8_t *footer = buf + p - 32;
+        uint32_t tag_size = ((uint32_t)footer[15] << 24) | ((uint32_t)footer[14] << 16) |
+                            ((uint32_t)footer[13] << 8)  |  (uint32_t)footer[12];
+        p -= 32;
+        if (p >= (size_t)tag_size)
+        {
+            tags[n].offset = base + p - (size_t)tag_size; tags[n].size = (uint64_t)tag_size + 32; tags[n].tag_type = MP3D_TAG_APEV2; n++;
+            p -= (size_t)tag_size;
+        } else
+        {
+            p += 32; /* malformed APE footer: leave the bytes for the unexplained-byte region */
+        }
+    }
+#endif /* MINIMP3_NOSKIP_APEV2 */
+    /* tags are discovered back-to-front, reverse to ascending file order */
+    for (i = 0, j = n - 1; i < j; i++, j--)
+    {
+        mp3dec_tail_tag_t tmp = tags[i];
+        tags[i] = tags[j];
+        tags[j] = tmp;
+    }
+    *num_tags = n;
+    return p;
+}
+
+/* Shared scanner for memory (io == 0) and callback input. Chunked reads only move the buffer
+   window; every emitted offset is absolute stream position, so both entry points produce
+   identical region semantics. */
+static int mp3dec_iterate_regions(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data)
+{
+    mp3dec_region_scan_t s;
+    mp3dec_tail_tag_t tags[3];
+    const uint8_t *p;
+    uint64_t base = 0, data_end_abs = 0;
+    size_t filled = 0, consumed = 0, span_end, id3v2size = 0, tail_bytes;
+    int eof = 0, ret = 0, num_tags = 0, ti, free_format_bytes = 0;
+
+    if (!buf || !callback || (size_t)-1 == buf_size || (io && buf_size < MINIMP3_BUF_SIZE))
+        return MP3D_E_PARAM;
+
+    memset(&s, 0, sizeof(s));
+    memset(tags, 0, sizeof(tags));
+    s.callback = callback;
+    s.user_data = user_data;
+    mp3dec_init(&s.dec);
+    p = buf;
+
+    if (io)
+    {
+        if (io->seek(0, io->seek_data))
+            return MP3D_E_IOERROR;
+        filled = io->read(buf, MINIMP3_ID3_DETECT_SIZE, io->read_data);
+        if (filled > MINIMP3_ID3_DETECT_SIZE)
+            return MP3D_E_IOERROR;
+        if (filled < MINIMP3_ID3_DETECT_SIZE)
+        {   /* whole stream fits in the first read and can not hold an ID3v2 tag */
+            eof = 1;
+            tail_bytes = mp3dec_region_parse_tail(buf, filled, 0, tags, &num_tags);
+            data_end_abs = tail_bytes;
+        } else
+        {
+            id3v2size = mp3dec_skip_id3v2(buf, filled);
+            if (id3v2size)
+            {
+                if (io->seek(id3v2size, io->seek_data))
+                    return MP3D_E_IOERROR;
+                filled = io->read(buf, buf_size, io->read_data);
+                if (filled > buf_size)
+                    return MP3D_E_IOERROR;
+                base = id3v2size;
+                eof = (filled != buf_size);
+                ret = mp3dec_region_emit_tag(&s, 0, id3v2size, MP3D_TAG_ID3V2);
+                if (ret)
+                    return ret;
+                if (eof)
+                {
+                    tail_bytes = mp3dec_region_parse_tail(buf, filled, base, tags, &num_tags);
+                    data_end_abs = base + tail_bytes;
+                }
+            } else
+            {
+                size_t readed = io->read(buf + MINIMP3_ID3_DETECT_SIZE, buf_size - MINIMP3_ID3_DETECT_SIZE, io->read_data);
+                if (readed > (buf_size - MINIMP3_ID3_DETECT_SIZE))
+                    return MP3D_E_IOERROR;
+                filled += readed;
+                eof = (readed != (buf_size - MINIMP3_ID3_DETECT_SIZE));
+                if (eof)
+                {
+                    tail_bytes = mp3dec_region_parse_tail(buf, filled, 0, tags, &num_tags);
+                    data_end_abs = tail_bytes;
+                }
+            }
+        }
+    } else
+    {
+        size_t orig_size = buf_size;
+        eof = 1;
+        id3v2size = mp3dec_skip_id3v2(buf, buf_size);
+        if (id3v2size)
+        {
+            if (id3v2size >= buf_size)
+                id3v2size = buf_size;
+            ret = mp3dec_region_emit_tag(&s, 0, id3v2size, MP3D_TAG_ID3V2);
+            if (ret)
+                return ret;
+            p += id3v2size;
+            base = id3v2size;
+            filled = orig_size - id3v2size;
+        } else
+        {
+            filled = orig_size;
+        }
+        /* resolve trailing tags on the post-ID3v2 window so data_end_abs shares base's coordinate space */
+        tail_bytes = mp3dec_region_parse_tail(p, filled, base, tags, &num_tags);
+        data_end_abs = base + tail_bytes;
+    }
+
+    while (1)
+    {
+        int i, frame_size = 0, span;
+        const uint8_t *hdr;
+        if (io && (filled - consumed) < MINIMP3_BUF_SIZE)
+        {   /* keep minimum 10 consecutive mp3 frames (~16KB) worst case; absolute offsets survive the memmove via base.
+               Refills keep happening after EOF until the window holds the whole remaining tail. */
+            size_t readed;
+            memmove(buf, buf + consumed, filled - consumed);
+            base += consumed;
+            filled -= consumed;
+            consumed = 0;
+            if (!eof)
+            {
+                readed = io->read(buf + filled, buf_size - filled, io->read_data);
+                if (readed > (buf_size - filled))
+                    return MP3D_E_IOERROR;
+                if (readed != (buf_size - filled))
+                {
+                    eof = 1;
+                    tail_bytes = mp3dec_region_parse_tail(buf, filled + readed, base, tags, &num_tags);
+                    data_end_abs = base + tail_bytes;
+                }
+                filled += readed;
+            }
+        }
+        /* a malformed stream can make the trailing-tag span end before the current window start; clamp
+           so data_end_abs - base (below) can not underflow and every remaining byte stays unexplained */
+        if (eof && data_end_abs <= base)
+            break;
+        span_end = eof ? (size_t)(data_end_abs - base) : filled;
+        if (consumed >= span_end)
+            break;
+        /* mp3d_find_frame() requires at least HDR_SIZE bytes: its i < mp3_bytes - HDR_SIZE loop
+           condition underflows on a smaller (or empty) remaining span and would read past the buffer. */
+        if (span_end - consumed < HDR_SIZE)
+        {
+            if (!s.have_pending)
+            {
+                s.have_pending = 1;
+                s.pending_start = s.pos;
+            }
+            s.pos += span_end - consumed;
+            s.scanned_size = s.pos;
+            break;
+        }
+        /* Frame search stays inside the non-tag span: at EOF the trailing ID3v1/APEv2 bytes must not
+           enter mp3d_find_frame()'s lookahead, otherwise the last audio frame fails its header match.
+           free_format_bytes is per-search state, like in mp3dec_iterate_*(): a stale value from a
+           previous frame would let a free-bitrate false sync borrow the old frame length. */
+        free_format_bytes = 0;
+        span = (int)MINIMP3_MIN(span_end - consumed, (size_t)INT_MAX);
+        i = mp3d_find_frame(p + consumed, span, &free_format_bytes, &frame_size);
+        if (i)
+        {   /* bytes skipped while searching for sync stay unexplained */
+            if (!s.have_pending)
+            {
+                s.have_pending = 1;
+                s.pending_start = s.pos;
+            }
+            s.pos += (uint64_t)i;
+            s.scanned_size = s.pos;
+            consumed += (size_t)i;
+            if (!frame_size)
+                continue;
+        }
+        if (!frame_size)
+            break;
+        if ((uint64_t)consumed + (uint64_t)frame_size > span_end)
+            break; /* candidate crosses into the trailing tag region; the remaining bytes are unexplained */
+        hdr = p + consumed;
+        ret = mp3dec_region_emit_audio(&s, hdr, frame_size, (int)MINIMP3_MIN(span_end - consumed, (size_t)INT_MAX));
+        if (ret)
+            return ret;
+        consumed += (size_t)frame_size;
+    }
+    /* remaining bytes with no frame sync form the final unexplained run */
+    ret = mp3dec_region_flush_pending(&s);
+    if (ret)
+        return ret;
+    /* trailing tags close the partition, in ascending file order */
+    for (ti = 0; ti < num_tags; ti++)
+    {
+        ret = mp3dec_region_emit_tag(&s, tags[ti].offset, tags[ti].size, tags[ti].tag_type);
+        if (ret)
+            return ret;
+    }
+    return 0;
+}
+
+int mp3dec_iterate_regions_buf(const uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data)
+{
+    return mp3dec_iterate_regions(0, (uint8_t *)buf, buf_size, callback, user_data);
+}
+
+int mp3dec_iterate_regions_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_REGION_CB callback, void *user_data)
+{
+    if (!io)
+        return MP3D_E_PARAM;
+    return mp3dec_iterate_regions(io, buf, buf_size, callback, user_data);
+}
+
+int mp3dec_region_list_init(mp3dec_region_list_t *list)
+{
+    if (!list)
+        return MP3D_E_PARAM;
+    memset(list, 0, sizeof(*list));
+    return 0;
+}
+
+int mp3dec_region_list_cb(void *user_data, const mp3dec_region_info_t *region)
+{
+    mp3dec_region_list_t *list = (mp3dec_region_list_t *)user_data;
+    mp3dec_region_info_t *alloc;
+    size_t new_capacity;
+    if (!list || !region)
+        return MP3D_E_PARAM;
+    if (list->num_regions + 1 > list->capacity)
+    {
+        new_capacity = list->capacity ? list->capacity*2 : 64;
+        if (new_capacity < list->capacity || new_capacity > (size_t)-1 / sizeof(mp3dec_region_info_t))
+            return MP3D_E_MEMORY;
+        alloc = (mp3dec_region_info_t *)MINIMP3_REALLOC(list->regions, sizeof(mp3dec_region_info_t)*new_capacity);
+        if (!alloc)
+            return MP3D_E_MEMORY;
+        list->regions = alloc;
+        list->capacity = new_capacity;
+    }
+    list->regions[list->num_regions++] = *region;
+    list->scanned_size = region->offset + region->size;
+    return 0;
+}
+
+void mp3dec_region_list_free(mp3dec_region_list_t *list)
+{
+    if (!list)
+        return;
+    if (list->regions)
+        MINIMP3_FREE(list->regions);
+    memset(list, 0, sizeof(*list));
 }
 
 static int mp3dec_load_index(void *user_data, const uint8_t *frame, int frame_size, int free_format_bytes, size_t buf_size, uint64_t offset, mp3dec_frame_info_t *info)

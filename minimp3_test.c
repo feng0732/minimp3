@@ -472,6 +472,92 @@ static int count_frames(const uint8_t *buf, int size)
     return n;
 }
 
+/* in-memory IO for exercising the callback region scanner without a FILE* */
+typedef struct
+{
+    const uint8_t *buf;
+    size_t size, pos;
+} test_mem_io_t;
+
+static size_t test_mem_read(void *buf, size_t size, void *user_data)
+{
+    test_mem_io_t *m = (test_mem_io_t *)user_data;
+    size_t n = size;
+    if (m->pos + n > m->size)
+        n = m->size - m->pos;
+    memcpy(buf, m->buf + m->pos, n);
+    m->pos += n;
+    return n;
+}
+
+static int test_mem_seek(uint64_t position, void *user_data)
+{
+    test_mem_io_t *m = (test_mem_io_t *)user_data;
+    if (position > m->size)
+        return -1;
+    m->pos = (size_t)position;
+    return 0;
+}
+
+/* region callback that counts emissions and optionally stops after a limit */
+typedef struct
+{
+    int count;
+    int stop_after;
+    uint64_t last_end;
+} test_region_cb_t;
+
+static int test_region_cb(void *user_data, const mp3dec_region_info_t *region)
+{
+    test_region_cb_t *c = (test_region_cb_t *)user_data;
+    c->count++;
+    c->last_end = region->offset + region->size;
+    if (c->stop_after && c->count >= c->stop_after)
+        return MP3D_E_USER;
+    return 0;
+}
+
+/* Verifies a collected list tiles [0, file_size) and audio nominal sample ranges are contiguous. */
+static void test_region_list_invariants(const char *name, const mp3dec_region_list_t *list, size_t file_size)
+{
+    size_t i;
+    uint64_t prev_end = 0, nominal = 0;
+    if (list->scanned_size != (uint64_t)file_size)
+    {
+        printf("failed (%s: scanned size)\n", name);
+        exit(1);
+    }
+    for (i = 0; i < list->num_regions; i++)
+    {
+        const mp3dec_region_info_t *r = &list->regions[i];
+        if (r->offset != prev_end)
+        {
+            printf("failed (%s: region %u not contiguous)\n", name, (unsigned)i);
+            exit(1);
+        }
+        prev_end = r->offset + r->size;
+        if (r->type == MP3D_REGION_AUDIO)
+        {
+            if (r->samples_nominal_start != nominal || r->samples_nominal_end <= r->samples_nominal_start)
+            {
+                printf("failed (%s: nominal sample range at %u)\n", name, (unsigned)i);
+                exit(1);
+            }
+            if ((r->audio_status == MP3D_AUDIO_DECODED) == (r->decoded_samples == 0))
+            {
+                printf("failed (%s: decode status/samples mismatch at %u)\n", name, (unsigned)i);
+                exit(1);
+            }
+            nominal = r->samples_nominal_end;
+        }
+    }
+    if (prev_end != (uint64_t)file_size)
+    {
+        printf("failed (%s: tiling does not cover whole input)\n", name);
+        exit(1);
+    }
+}
+
 static int self_test(const char *input_file_name)
 {
     int ret, size = 0;
@@ -567,6 +653,165 @@ static int self_test(const char *input_file_name)
         memcpy(sb + s128 + s64, h128, 4); memcpy(sb + 2 * s128 + s64, h64, 4);
         memset(sb + 2 * s128 + 2 * s64, 0, 4);
         ASSERT(4 == count_frames(sb, 2 * s128 + 2 * s64 + 4));     /* C: VBR stream with a padded tail     */
+    }
+
+    {
+        /* Full media audit: the region list must tile the input, distinguish audio/tag/unknown bytes,
+           carry nominal sample ranges and decode status, and behave identically for buffer and
+           chunked callback input. */
+        static const uint8_t fh[4] = { 0xff, 0xfb, 0x92, 0x00 }; /* MPEG-1 L3, 128 kbps, 44.1 kHz, stereo */
+        const int fsz = hdr_frame_bytes(fh, 0) + hdr_padding(fh);
+        const size_t pre = 8, nframes = 8;
+        size_t total = pre + nframes*(size_t)fsz, k;
+        uint8_t *stream = (uint8_t *)calloc(1, total);
+        mp3dec_region_list_t lb, lc;
+        mp3dec_io_t io;
+        test_mem_io_t mio;
+        uint8_t *iobuf;
+        test_region_cb_t rc;
+        size_t i;
+        int naudio = 0, nunknown = 0;
+        ASSERT(418 == fsz);
+        memset(stream, 0x11, pre); /* leading non-sync garbage, must stay an unexplained region */
+        for (k = 0; k < nframes; k++)
+            memcpy(stream + pre + k*(size_t)fsz, fh, 4);
+
+        /* buffer mode: full tiling and per-region meaning */
+        mp3dec_region_list_init(&lb);
+        ret = mp3dec_iterate_regions_buf(stream, total, mp3dec_region_list_cb, &lb);
+        ASSERT(0 == ret);
+        test_region_list_invariants("synthetic-buf", &lb, total);
+        for (i = 0; i < lb.num_regions; i++)
+        {
+            const mp3dec_region_info_t *r = &lb.regions[i];
+            if (r->type == MP3D_REGION_AUDIO) naudio++;
+            else if (r->type == MP3D_REGION_UNKNOWN) nunknown++;
+            else
+            {
+                printf("failed, unexpected tag in synthetic stream\n");
+                exit(1);
+            }
+        }
+        ASSERT((int)nframes == naudio && 1 == nunknown);
+        ASSERT(MP3D_REGION_UNKNOWN == lb.regions[0].type && 0 == lb.regions[0].offset && pre == lb.regions[0].size);
+        /* nominal sample ranges are contiguous stereo slots (1152*2 = 2304 per frame), all decoded */
+        for (i = 0; i < nframes; i++)
+        {
+            const mp3dec_region_info_t *r = &lb.regions[i + 1];
+            ASSERT(MP3D_REGION_AUDIO == r->type);
+            ASSERT(r->samples_nominal_start == (uint64_t)i*2304);
+            ASSERT(r->samples_nominal_end == (uint64_t)(i + 1)*2304);
+            ASSERT(MP3D_AUDIO_DECODED == r->audio_status && 2304 == r->decoded_samples);
+        }
+
+        /* callback mode through a chunked in-memory IO must produce the identical partition */
+        iobuf = (uint8_t *)malloc(MINIMP3_BUF_SIZE);
+        mio.buf = stream; mio.size = total; mio.pos = 0;
+        io.read = test_mem_read; io.seek = test_mem_seek; io.read_data = io.seek_data = &mio;
+        mp3dec_region_list_init(&lc);
+        ret = mp3dec_iterate_regions_cb(&io, iobuf, MINIMP3_BUF_SIZE, mp3dec_region_list_cb, &lc);
+        ASSERT(0 == ret);
+        test_region_list_invariants("synthetic-cb", &lc, total);
+        ASSERT(lb.num_regions == lc.num_regions);
+        for (i = 0; i < lb.num_regions; i++)
+        {
+            const mp3dec_region_info_t *a = &lb.regions[i], *b = &lc.regions[i];
+            ASSERT(a->type == b->type && a->offset == b->offset && a->size == b->size);
+            ASSERT(a->audio_status == b->audio_status && a->tag_type == b->tag_type);
+            ASSERT(a->samples_nominal_start == b->samples_nominal_start);
+            ASSERT(a->samples_nominal_end == b->samples_nominal_end);
+            ASSERT(a->decoded_samples == b->decoded_samples && a->region_flags == b->region_flags);
+        }
+        mp3dec_region_list_free(&lb);
+        mp3dec_region_list_free(&lc);
+
+        /* early stop: the callback return value propagates and only the confirmed prefix is covered */
+        memset(&rc, 0, sizeof(rc));
+        rc.stop_after = 2;
+        ret = mp3dec_iterate_regions_buf(stream, total, test_region_cb, &rc);
+        ASSERT(MP3D_E_USER == ret && 2 == rc.count);
+        ASSERT(rc.last_end == (pre + (size_t)fsz)); /* covers unknown prefix + first audio frame */
+        free(iobuf);
+        free(stream);
+    }
+
+    {
+        /* Leading ID3v2-only and garbage-only inputs are still fully tiled, and APEv2/ID3v1 tails
+           keep their byte ranges when real files are scanned through both entry points. */
+        mp3dec_region_list_t list;
+        mp3dec_io_t io;
+        test_mem_io_t mio;
+        uint8_t *iobuf = (uint8_t *)malloc(MINIMP3_BUF_SIZE);
+        uint8_t garbage[5] = { 's', 'm', 'a', 'l', 'l' };
+
+        mp3dec_region_list_init(&list);
+        ret = mp3dec_iterate_regions_buf(garbage, sizeof(garbage), mp3dec_region_list_cb, &list);
+        ASSERT(0 == ret && 1 == list.num_regions);
+        ASSERT(MP3D_REGION_UNKNOWN == list.regions[0].type && sizeof(garbage) == list.regions[0].size);
+        mp3dec_region_list_free(&list);
+
+        /* ID3v2-only vector: one tag region spanning the whole file */
+        {
+            FILE *vf = fopen("vectors/l3-nonstandard-id3v2-only.bit", "rb");
+            long vsize;
+            uint8_t *vbuf;
+            ASSERT(0 != vf);
+            fseek(vf, 0, SEEK_END); vsize = ftell(vf); fseek(vf, 0, SEEK_SET);
+            vbuf = (uint8_t *)malloc((size_t)vsize);
+            if ((long)fread(vbuf, 1, (size_t)vsize, vf) != vsize) exit(1);
+            fclose(vf);
+            mp3dec_region_list_init(&list);
+            ret = mp3dec_iterate_regions_buf(vbuf, (size_t)vsize, mp3dec_region_list_cb, &list);
+            ASSERT(0 == ret && 1 == list.num_regions);
+            ASSERT(MP3D_REGION_TAG == list.regions[0].type && MP3D_TAG_ID3V2 == list.regions[0].tag_type);
+            ASSERT(list.regions[0].size == (uint64_t)vsize);
+            test_region_list_invariants("id3v2-only", &list, (size_t)vsize);
+            mp3dec_region_list_free(&list);
+            free(vbuf);
+        }
+
+        /* ID3v1 + APEv2 vector through callback IO: two ordered tag regions after the audio */
+        {
+            FILE *vf = fopen("vectors/l3-nonstandard-id3v1-apetag.bit", "rb");
+            long vsize;
+            uint8_t *vbuf;
+            size_t i, have_ape = 0, have_v1 = 0, have_audio = 0;
+            ASSERT(0 != vf);
+            fseek(vf, 0, SEEK_END); vsize = ftell(vf); fseek(vf, 0, SEEK_SET);
+            vbuf = (uint8_t *)malloc((size_t)vsize);
+            if ((long)fread(vbuf, 1, (size_t)vsize, vf) != vsize) exit(1);
+            fclose(vf);
+            mio.buf = vbuf; mio.size = (size_t)vsize; mio.pos = 0;
+            io.read = test_mem_read; io.seek = test_mem_seek; io.read_data = io.seek_data = &mio;
+            mp3dec_region_list_init(&list);
+            ret = mp3dec_iterate_regions_cb(&io, iobuf, MINIMP3_BUF_SIZE, mp3dec_region_list_cb, &list);
+            ASSERT(0 == ret);
+            test_region_list_invariants("id3v1-ape-cb", &list, (size_t)vsize);
+            for (i = 0; i < list.num_regions; i++)
+            {
+                if (list.regions[i].type == MP3D_REGION_AUDIO) have_audio++;
+                if (list.regions[i].type == MP3D_REGION_TAG && list.regions[i].tag_type == MP3D_TAG_APEV2) have_ape++;
+                if (list.regions[i].type == MP3D_REGION_TAG && list.regions[i].tag_type == MP3D_TAG_ID3V1) have_v1++;
+            }
+            ASSERT(have_audio && 1 == have_ape && 1 == have_v1);
+            /* APEv2 sits before ID3v1 in file order */
+            ASSERT(list.regions[list.num_regions - 2].tag_type == MP3D_TAG_APEV2);
+            ASSERT(list.regions[list.num_regions - 1].tag_type == MP3D_TAG_ID3V1);
+            mp3dec_region_list_free(&list);
+            free(vbuf);
+        }
+        free(iobuf);
+    }
+
+    {
+        /* parameter validation */
+        mp3dec_region_list_t list;
+        ASSERT(MP3D_E_PARAM == mp3dec_iterate_regions_buf(0, 10, mp3dec_region_list_cb, &list));
+        ASSERT(MP3D_E_PARAM == mp3dec_iterate_regions_buf(buf, (size_t)-1, mp3dec_region_list_cb, &list));
+        ASSERT(MP3D_E_PARAM == mp3dec_iterate_regions_buf(buf, 10, 0, 0));
+        ASSERT(MP3D_E_PARAM == mp3dec_region_list_init(0));
+        ASSERT(MP3D_E_PARAM == mp3dec_region_list_cb(0, 0));
+        ASSERT(MP3D_E_PARAM == mp3dec_iterate_regions_cb(0, (uint8_t *)buf, MINIMP3_BUF_SIZE, mp3dec_region_list_cb, &list));
     }
 
     ret = mp3dec_detect_buf(0, size);
