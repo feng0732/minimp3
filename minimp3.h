@@ -19,6 +19,62 @@ typedef struct
     int frame_bytes, frame_offset, channels, hz, layer, bitrate_kbps;
 } mp3dec_frame_info_t;
 
+/* Maximum number of scalefactor bands in one Layer III granule (short blocks). */
+#define MP3D_STEREO_MAX_BANDS    39
+/* Maximum number of granules per frame (Layer I/II synthesize up to 3). */
+#define MP3D_STEREO_MAX_GRANULES 3
+
+/*
+    Stereo processing actually applied to a frequency band before the
+    synthesis filterbank. The values describe what happens to the coded
+    channels inside the decoder for that band, not merely header switches.
+*/
+typedef enum
+{
+    MP3D_STEREO_MONO = 0,       /* mono frame: only the left channel exists */
+    MP3D_STEREO_INDEPENDENT,    /* L/R coded independently, left untouched */
+    MP3D_STEREO_MIDSIDE,        /* mid/side: L'=M+S, R'=M-S (M in left, S in right) */
+    MP3D_STEREO_INTENSITY,      /* intensity stereo: both outputs derive from left */
+    MP3D_STEREO_L12_JOINT       /* Layer I/II joint band: right subband copied from left */
+} mp3d_stereo_mode_t;
+
+typedef struct
+{
+    int mode;                   /* one of mp3d_stereo_mode_t */
+    int width;                  /* frequency lines covered by this band in the granule buffer */
+    int ist_pos;                /* intensity stereo position used; -1 when not applicable */
+    /* Exact channel contributions of the pre-synthesis processing:
+       L' = l_from_l*L + l_from_r*R,  R' = r_from_l*L + r_from_r*R,
+       where L/R are the coded channels (for mid/side L=M, R=S). */
+    float l_from_l, l_from_r;
+    float r_from_l, r_from_r;
+} mp3dec_stereo_band_t;
+
+typedef struct
+{
+    int block_type;             /* Layer III window type (0 long, 2 short, 3 stop); 0 for Layer I/II */
+    int mixed_block_flag;       /* Layer III mixed block flag; 0 for Layer I/II */
+    int n_long_sfb;             /* long window scalefactor bands (Layer I/II: subband count) */
+    int n_short_sfb;            /* short window scalefactor bands (0 for long blocks/Layer I/II) */
+    int sample_offset;          /* first PCM sample (per channel) of this granule in the frame */
+    int samples;                /* PCM samples per channel synthesized from this granule */
+    int nbands;                 /* number of valid entries in band[] */
+    mp3dec_stereo_band_t band[MP3D_STEREO_MAX_BANDS];
+} mp3dec_stereo_granule_t;
+
+typedef struct
+{
+    int frame_valid;            /* 1 when the frame produced audio, 0 on any no-audio/error path */
+    int channels;               /* channels of the parsed frame (1 or 2) */
+    int layer;                  /* parsed frame layer (1, 2 or 3) */
+    int stereo_mode;            /* raw header stereo mode field (0..3, 3 = mono) */
+    int mode_ext;               /* raw header mode extension field (0..3) */
+    int ms_stereo;              /* raw header mid/side stereo flag */
+    int i_stereo;               /* raw header intensity stereo flag */
+    int ngranules;              /* number of valid entries in granule[] */
+    mp3dec_stereo_granule_t granule[MP3D_STEREO_MAX_GRANULES];
+} mp3dec_stereo_info_t;
+
 typedef struct
 {
     float mdct_overlap[2][9*32], qmf_state[15*2*32];
@@ -34,6 +90,14 @@ typedef float mp3d_sample_t;
 void mp3dec_f32_to_s16(const float *in, int16_t *out, int num_samples);
 #endif /* MINIMP3_FLOAT_OUTPUT */
 int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_sample_t *pcm, mp3dec_frame_info_t *info);
+/*
+    Same as mp3dec_decode_frame(), additionally reporting the per-granule,
+    per-band stereo processing actually performed before synthesis. When
+    stereo is NULL the behaviour is identical to mp3dec_decode_frame(); PCM
+    output is never changed by the observation. On any path that produces no
+    audio the structure is left zeroed (frame_valid == 0).
+*/
+int mp3dec_decode_frame_obs(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_sample_t *pcm, mp3dec_frame_info_t *info, mp3dec_stereo_info_t *stereo);
 
 #ifdef __cplusplus
 }
@@ -83,6 +147,42 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
 
 #define MINIMP3_MIN(a, b)           ((a) > (b) ? (b) : (a))
 #define MINIMP3_MAX(a, b)           ((a) < (b) ? (b) : (a))
+
+/* Records the stereo treatment of one frequency band without touching PCM. */
+static void obs_band_set(mp3dec_stereo_granule_t *gobs, int band, int mode, int width, int ist_pos,
+                         float l_from_l, float l_from_r, float r_from_l, float r_from_r)
+{
+    mp3dec_stereo_band_t *b;
+    if (!gobs || band < 0 || band >= MP3D_STEREO_MAX_BANDS)
+        return;
+    b = &gobs->band[band];
+    b->mode = mode;
+    b->width = width;
+    b->ist_pos = ist_pos;
+    b->l_from_l = l_from_l;
+    b->l_from_r = l_from_r;
+    b->r_from_l = r_from_l;
+    b->r_from_r = r_from_r;
+}
+
+/* Fills every band of a granule whose coded channels are not jointly processed.
+   Identity contributions are recorded (L'=L, R'=R); mono frames set MONO mode,
+   whose absent right channel is represented by zero right contributions. */
+static void obs_fill_simple(mp3dec_stereo_granule_t *gobs, const uint8_t *sfb, int nbands, int mode)
+{
+    int i;
+    /* Mono has no coded right channel: both right contributions are zero.
+       Independent stereo keeps identity: L'=L, R'=R. */
+    float r_from_l = 0.f;
+    float r_from_r = (mode == MP3D_STEREO_MONO) ? 0.f : 1.f;
+    if (!gobs)
+        return;
+    for (i = 0; i < nbands; i++)
+    {
+        obs_band_set(gobs, i, mode, sfb[i], -1, 1.f, 0.f, r_from_l, r_from_r);
+    }
+    gobs->nbands = nbands;
+}
 
 #if !defined(MINIMP3_NO_SIMD)
 
@@ -491,6 +591,37 @@ static void L12_apply_scf_384(L12_scale_info *sci, const float *scf, float *dst)
         {
             dst[k + 0]   *= scf[0];
             dst[k + 576] *= scf[3];
+        }
+    }
+}
+
+/*
+    Records Layer I/II subband stereo treatment. Below stereo_bands both
+    channels are coded independently; from stereo_bands on, joint stereo codes
+    only the left subband and the right output is copied from it.
+*/
+static void L12_obs_fill(mp3dec_stereo_granule_t *gobs, const L12_scale_info *sci, int mono)
+{
+    int i;
+    if (!gobs)
+        return;
+    gobs->block_type = 0;
+    gobs->mixed_block_flag = 0;
+    gobs->n_long_sfb = sci->total_bands;
+    gobs->n_short_sfb = 0;
+    gobs->nbands = sci->total_bands;
+    for (i = 0; i < sci->total_bands; i++)
+    {
+        if (mono)
+        {
+            obs_band_set(gobs, i, MP3D_STEREO_MONO, 18, -1, 1.f, 0.f, 0.f, 0.f);
+        } else if (i < sci->stereo_bands)
+        {
+            obs_band_set(gobs, i, MP3D_STEREO_INDEPENDENT, 18, -1, 1.f, 0.f, 0.f, 1.f);
+        } else
+        {
+            /* right subband has no coded data and is taken from the left */
+            obs_band_set(gobs, i, MP3D_STEREO_L12_JOINT, 18, -1, 1.f, 0.f, 1.f, 0.f);
         }
     }
 }
@@ -962,7 +1093,7 @@ static void L3_stereo_top_band(const float *right, const uint8_t *sfb, int nband
     }
 }
 
-static void L3_stereo_process(float *left, const uint8_t *ist_pos, const uint8_t *sfb, const uint8_t *hdr, int max_band[3], int mpeg2_sh)
+static void L3_stereo_process(float *left, const uint8_t *ist_pos, const uint8_t *sfb, const uint8_t *hdr, int max_band[3], int mpeg2_sh, mp3dec_stereo_granule_t *gobs)
 {
     static const float g_pan[7*2] = { 0,1,0.21132487f,0.78867513f,0.36602540f,0.63397460f,0.5f,0.5f,0.63397460f,0.36602540f,0.78867513f,0.21132487f,1,0 };
     const uint8_t mpeg1 = HDR_TEST_MPEG1(hdr);
@@ -988,16 +1119,29 @@ static void L3_stereo_process(float *left, const uint8_t *ist_pos, const uint8_t
                     kr = 1;
                 }
             }
+            /* coded right channel is absent here: both outputs derive from coded left */
+            obs_band_set(gobs, (int)i, MP3D_STEREO_INTENSITY, sfb[i], (int)ipos,
+                         kl*s, 0.f, kr*s, 0.f);
             L3_intensity_stereo_band(left, sfb[i], kl*s, kr*s);
         } else if (HDR_TEST_MS_STEREO(hdr))
         {
+            /* coded channels hold mid (left) and side (right): L'=M+S, R'=M-S */
+            obs_band_set(gobs, (int)i, MP3D_STEREO_MIDSIDE, sfb[i], -1,
+                         1.f, 1.f, 1.f, -1.f);
             L3_midside_stereo(left, sfb[i]);
+        } else
+        {
+            /* intensity stereo flag on but band keeps real right channel: independent */
+            obs_band_set(gobs, (int)i, MP3D_STEREO_INDEPENDENT, sfb[i], -1,
+                         1.f, 0.f, 0.f, 1.f);
         }
         left += sfb[i];
     }
+    if (gobs)
+        gobs->nbands = (int)i;
 }
 
-static void L3_intensity_stereo(float *left, uint8_t *ist_pos, const L3_gr_info_t *gr, const uint8_t *hdr)
+static void L3_intensity_stereo(float *left, uint8_t *ist_pos, const L3_gr_info_t *gr, const uint8_t *hdr, mp3dec_stereo_granule_t *gobs)
 {
     int max_band[3], n_sfb = gr->n_long_sfb + gr->n_short_sfb;
     int i, max_blocks = gr->n_short_sfb ? 3 : 1;
@@ -1014,7 +1158,7 @@ static void L3_intensity_stereo(float *left, uint8_t *ist_pos, const L3_gr_info_
         int prev = itop - max_blocks;
         ist_pos[itop] = max_band[i] >= prev ? default_pos : ist_pos[prev];
     }
-    L3_stereo_process(left, ist_pos, gr->sfbtab, hdr, max_band, gr[1].scalefac_compress & 1);
+    L3_stereo_process(left, ist_pos, gr->sfbtab, hdr, max_band, gr[1].scalefac_compress & 1, gobs);
 }
 
 static void L3_reorder(float *grbuf, float *scratch, const uint8_t *sfb)
@@ -1260,7 +1404,7 @@ static int L3_restore_reservoir(mp3dec_t *h, bs_t *bs, mp3dec_scratch_t *s, int 
     return h->reserv >= main_data_begin;
 }
 
-static void L3_decode(mp3dec_t *h, mp3dec_scratch_t *s, L3_gr_info_t *gr_info, int nch)
+static void L3_decode(mp3dec_t *h, mp3dec_scratch_t *s, L3_gr_info_t *gr_info, int nch, mp3dec_stereo_granule_t *gobs)
 {
     int ch;
 
@@ -1271,12 +1415,35 @@ static void L3_decode(mp3dec_t *h, mp3dec_scratch_t *s, L3_gr_info_t *gr_info, i
         L3_huffman(s->grbuf[ch], &s->bs, gr_info + ch, s->scf, layer3gr_limit);
     }
 
+    if (gobs)
+    {
+        const L3_gr_info_t *g0 = &gr_info[0];
+        gobs->block_type = g0->block_type;
+        gobs->mixed_block_flag = g0->mixed_block_flag;
+        gobs->n_long_sfb = g0->n_long_sfb;
+        gobs->n_short_sfb = g0->n_short_sfb;
+    }
+
     if (HDR_TEST_I_STEREO(h->header))
     {
-        L3_intensity_stereo(s->grbuf[0], s->ist_pos[1], gr_info, h->header);
+        L3_intensity_stereo(s->grbuf[0], s->ist_pos[1], gr_info, h->header, gobs);
     } else if (HDR_IS_MS_STEREO(h->header))
     {
+        int i;
+        for (i = 0; gr_info->sfbtab[i]; i++)
+        {
+            obs_band_set(gobs, i, MP3D_STEREO_MIDSIDE, gr_info->sfbtab[i], -1,
+                         1.f, 1.f, 1.f, -1.f);
+        }
+        if (gobs)
+            gobs->nbands = i;
         L3_midside_stereo(s->grbuf[0], 576);
+    } else if (nch == 1)
+    {
+        obs_fill_simple(gobs, gr_info->sfbtab, gr_info->n_long_sfb + gr_info->n_short_sfb, MP3D_STEREO_MONO);
+    } else
+    {
+        obs_fill_simple(gobs, gr_info->sfbtab, gr_info->n_long_sfb + gr_info->n_short_sfb, MP3D_STEREO_INDEPENDENT);
     }
 
     for (ch = 0; ch < nch; ch++, gr_info++)
@@ -1801,11 +1968,35 @@ void mp3dec_init(mp3dec_t *dec)
  */
 int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_sample_t *pcm, mp3dec_frame_info_t *info)
 {
+    return mp3dec_decode_frame_obs(dec, mp3, mp3_bytes, pcm, info, 0);
+}
+
+/**
+ * Decodes one MPEG frame, first locating the next frame and skipping any
+ * leading garbage or ID3v2 tag.
+ * @param dec decoder state, initialized with mp3dec_init
+ * @param mp3 buffer of compressed MPEG data
+ * @param mp3_bytes number of bytes available in mp3
+ * @param pcm output buffer for PCM samples, or NULL to only inspect the header
+ * @param info receives frame metadata; info->frame_bytes is always set to the
+ *             number of consumed (or skippable) bytes, even when 0 is returned
+ * @param stereo optional per-granule/per-band stereo observation; NULL disables
+ *             the observation and leaves all decoding behaviour unchanged. The
+ *             structure is zeroed on entry and frame_valid is set only when the
+ *             frame decodes successfully, so a zeroed structure accurately
+ *             reports a call that produced no audio.
+ * @return number of PCM samples per channel, or 0 on error/EOF
+ */
+int mp3dec_decode_frame_obs(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_sample_t *pcm, mp3dec_frame_info_t *info, mp3dec_stereo_info_t *stereo)
+{
     int i = 0, igr, frame_size = 0, success = 1;
     const uint8_t *hdr;
     bs_t bs_frame[1];
     mp3dec_scratch_t scratch;
+    int ngranules = 0;
     memset(scratch.ist_pos, 0, sizeof(scratch.ist_pos)); /* avoid use-of-uninitialized-value (scfsi reuse) */
+    if (stereo)
+        memset(stereo, 0, sizeof(*stereo));
 
     if (mp3_bytes > 4 && dec->header[0] == 0xff && hdr_compare(dec->header, mp3))
     {
@@ -1835,6 +2026,16 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
     info->layer = 4 - HDR_GET_LAYER(hdr);
     info->bitrate_kbps = hdr_bitrate_kbps(hdr);
 
+    if (stereo)
+    {
+        stereo->channels = info->channels;
+        stereo->layer = info->layer;
+        stereo->stereo_mode = HDR_GET_STEREO_MODE(hdr);
+        stereo->mode_ext = HDR_GET_STEREO_MODE_EXT(hdr);
+        stereo->ms_stereo = HDR_IS_MS_STEREO(hdr) ? 1 : 0;
+        stereo->i_stereo = HDR_TEST_I_STEREO(hdr) ? 1 : 0;
+    }
+
     if (!pcm)
     {
         return hdr_frame_samples(hdr);
@@ -1859,10 +2060,17 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
         {
             for (igr = 0; igr < (HDR_TEST_MPEG1(hdr) ? 2 : 1); igr++, pcm += 576*info->channels)
             {
+                mp3dec_stereo_granule_t *gobs = stereo ? &stereo->granule[igr] : 0;
                 memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
-                L3_decode(dec, &scratch, scratch.gr_info + igr*info->channels, info->channels);
+                L3_decode(dec, &scratch, scratch.gr_info + igr*info->channels, info->channels, gobs);
+                if (gobs)
+                {
+                    gobs->sample_offset = igr*576;
+                    gobs->samples = 576;
+                }
                 mp3d_synth_granule(dec->qmf_state, scratch.grbuf[0], 18, info->channels, pcm, scratch.syn[0]);
             }
+            ngranules = HDR_TEST_MPEG1(hdr) ? 2 : 1;
         }
         L3_save_reservoir(dec, &scratch);
     } else
@@ -1878,9 +2086,17 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
         {
             if (12 == (i += L12_dequantize_granule(scratch.grbuf[0] + i, bs_frame, sci, info->layer | 1)))
             {
+                mp3dec_stereo_granule_t *gobs = stereo ? &stereo->granule[ngranules] : 0;
                 i = 0;
                 L12_apply_scf_384(sci, sci->scf + igr, scratch.grbuf[0]);
+                L12_obs_fill(gobs, sci, info->channels == 1);
+                if (gobs)
+                {
+                    gobs->sample_offset = ngranules*384;
+                    gobs->samples = 384;
+                }
                 mp3d_synth_granule(dec->qmf_state, scratch.grbuf[0], 12, info->channels, pcm, scratch.syn[0]);
+                ngranules++;
                 memset(scratch.grbuf, 0, sizeof(scratch.grbuf));
                 pcm += 384*info->channels;
             }
@@ -1891,6 +2107,12 @@ int mp3dec_decode_frame(mp3dec_t *dec, const uint8_t *mp3, int mp3_bytes, mp3d_s
             }
         }
 #endif /* MINIMP3_ONLY_MP3 */
+    }
+
+    if (stereo)
+    {
+        stereo->ngranules = ngranules;
+        stereo->frame_valid = success ? 1 : 0;
     }
     return success*hdr_frame_samples(dec->header);
 }

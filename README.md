@@ -148,6 +148,37 @@ As a special case, the decoder supports already split MP3 streams (for example,
 after doing an MP4 demux). In this case, the input buffer must contain _exactly
 one_ non-free-format frame.
 
+## Stereo processing observation
+
+The frame header only carries the stereo *switches* (mode, mode extension,
+mid/side and intensity stereo flags). It does not say which frequency bands a
+joint-stereo frame actually processes jointly, because that is decided per
+granule and per scalefactor band while decoding. ``mp3dec_decode_frame_obs()``
+returns, alongside the unchanged PCM, exactly what was done to every band
+before the synthesis filterbank:
+
+```c
+    mp3dec_stereo_info_t stereo;
+    samples = mp3dec_decode_frame_obs(&mp3d, input_buf, buf_size, pcm, &info, &stereo);
+```
+
+Passing ``NULL`` for the last argument makes it behave identically to
+``mp3dec_decode_frame()``; enabling the observation never changes the decoded
+samples. On a call that produces no audio the structure is zeroed, with
+``frame_valid == 0``.
+
+For each granule (``stereo.granule[g]``) each entry in ``band[]`` reports the
+processing actually applied to that scalefactor band (``mode``): ``MONO``,
+``INDEPENDENT`` (left/right coded separately), ``MIDSIDE`` (``L'=M+S``,
+``R'=M-S``), ``INTENSITY`` (both outputs panned from the coded left channel,
+including the used ``ist_pos``), or ``L12_JOINT`` for Layer I/II subbands whose
+right channel is copied from the left. The four contribution coefficients
+encode the exact pre-synthesis mapping
+``L' = l_from_l*L + l_from_r*R``, ``R' = r_from_l*L + r_from_r*R``, so the
+bands always correspond to the window organization (long/short/mixed) and MPEG
+version of that granule; ``width`` and ``sample_offset``/``samples`` tie each
+band and granule to the same frame's left/right PCM output.
+
 ## Installing minimp3 (vcpkg)
 
 Alternatively, you can build and install minimp3 using [vcpkg](https://github.com/Microsoft/vcpkg/) dependency manager:
