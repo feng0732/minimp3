@@ -472,6 +472,470 @@ static int count_frames(const uint8_t *buf, int size)
     return n;
 }
 
+/* MPEG-1 Layer III scfsi (scalefactor selection information) self-tests:
+   granule 1 of a channel may reuse the scalefactors of granule 0 instead of
+   retransmitting them (ISO 11172-3, 2.4.2.7). The tests below cover the whole
+   path from scalefactor reading to PCM output, with expectations derived from
+   the bitstream contract rather than from the implementation:
+   1. L3_read_scalefactors(): reuse and re-read pick the right source per scfsi
+      group and consume exactly the re-read groups' bits, so the following
+      main data is interpreted from the correct bit position.
+   2. L3_read_side_info(): scfsi bits are distributed to the second granule of
+      each channel, and a short/mixed block in granule 0 voids the reuse for
+      that channel (window organization change).
+   3. L3_decode_scalefactors(): reused groups reproduce granule 0 scalefactors
+      exactly, while granule-local preflag/scalefac_scale still apply on top.
+   4. Full frames: a frame whose granule 1 reuses scalefactors must decode to
+      bit-identical PCM as the same frame with the scalefactors explicitly
+      retransmitted (synthesis rounding is identical for both, so any mismatch
+      is a reuse/bit-position error, not a numerical one); a one-scalefactor
+      change must change the PCM, so the equality cannot be vacuous. */
+#define SCFSI_CHECK(c) if (!(c)) { printf("scfsi self-test failed, line=%d\n", __LINE__); exit(1); }
+
+/* MSB-first bit writer for synthetic bitstreams/frames (matches get_bits()). */
+typedef struct
+{
+    uint8_t *buf; /* must be zeroed by the caller */
+    int pos;      /* in bits */
+} scfsi_bitw_t;
+
+static void scfsi_put_bits(scfsi_bitw_t *w, unsigned value, int nbits)
+{
+    int i;
+    for (i = nbits - 1; i >= 0; i--)
+    {
+        if ((value >> i) & 1)
+            w->buf[w->pos >> 3] |= (uint8_t)(1 << (7 - (w->pos & 7)));
+        w->pos++;
+    }
+}
+
+/* Number of scalefactors per scfsi group (ISO 11172-3, 2.4.2.7). */
+static const int scfsi_groups_long[4]  = { 6, 5, 5, 5 };  /* 21 long-window sfb */
+static const int scfsi_groups_short[4] = { 9, 9, 6, 12 }; /* 12 short-window sfb x 3 */
+
+/* Deterministic nontrivial 2-bit scalefactor pattern, distinct per channel. */
+static int scfsi_value(int ch, int sfb)
+{
+    return (sfb*5 + ch*2 + 1) & 3;
+}
+
+/* Bits occupied by the scalefactors of the selected groups;
+   scalefac_compress 9 below gives two bits per scalefactor in all groups. */
+static int scfsi_coded_scf_bits(int group_mask, int short_block)
+{
+    const int *groups = short_block ? scfsi_groups_short : scfsi_groups_long;
+    int g, n = 0;
+    for (g = 0; g < 4; g++)
+        if (group_mask & (8 >> g)) /* scfsi bit 3 (first transmitted) <-> group 0 */
+            n += groups[g];
+    return n*2;
+}
+
+/* Writes the 59-bit MPEG-1 per-granule side info. block_type 0 means a long
+   block (window_switching_flag clear). */
+static void scfsi_put_side_info_granule(scfsi_bitw_t *w, int block_type, int mixed_block, int part_23_length)
+{
+    scfsi_put_bits(w, (unsigned)part_23_length, 12);
+    scfsi_put_bits(w, 2, 9);   /* big_values: two pairs = four coefficients */
+    scfsi_put_bits(w, 208, 8); /* global_gain: nonzero PCM without clipping */
+    scfsi_put_bits(w, 9, 4);   /* scalefac_compress: two bits per scalefactor */
+    if (block_type)
+    {
+        scfsi_put_bits(w, 1, 1); /* window_switching_flag */
+        scfsi_put_bits(w, (unsigned)block_type, 2);
+        scfsi_put_bits(w, (unsigned)mixed_block, 1);
+        scfsi_put_bits(w, 1, 5); /* table_select[0] = 1 */
+        scfsi_put_bits(w, 0, 5); /* table_select[1] */
+        scfsi_put_bits(w, 0, 9); /* subblock_gain[0..2] */
+    } else
+    {
+        scfsi_put_bits(w, 0, 1); /* window_switching_flag */
+        scfsi_put_bits(w, 1, 5); /* table_select[0] = 1 */
+        scfsi_put_bits(w, 0, 5); /* table_select[1] */
+        scfsi_put_bits(w, 0, 5); /* table_select[2] */
+        scfsi_put_bits(w, 0, 4); /* region_count[0] */
+        scfsi_put_bits(w, 0, 3); /* region_count[1] */
+    }
+    scfsi_put_bits(w, 0, 1); /* preflag */
+    scfsi_put_bits(w, 0, 1); /* scalefac_scale */
+    scfsi_put_bits(w, 0, 1); /* count1_table_select */
+}
+
+/* Writes the scalefactors of the selected groups followed by the Huffman
+   big-value data of one granule/channel. The Huffman part uses table 1:
+   "000"+sign+sign = (1,1), "001"+sign = (1,0), "01"+sign = (0,1); sign 0 is
+   positive, so channel 0 takes 8 bits and channel 1 takes 9 bits. */
+static void scfsi_put_main_data(scfsi_bitw_t *w, int ch, int group_mask, int short_block, int scf_delta)
+{
+    const int *groups = short_block ? scfsi_groups_short : scfsi_groups_long;
+    int sfb = 0, g, k;
+    for (g = 0; g < 4; g++)
+    {
+        for (k = 0; k < groups[g]; k++, sfb++)
+        {
+            if (group_mask & (8 >> g))
+            {
+                int v = scfsi_value(ch, sfb);
+                if (scf_delta && !sfb)
+                    v = (v + scf_delta) & 3;
+                scfsi_put_bits(w, (unsigned)v, 2);
+            }
+        }
+    }
+    if (!ch)
+    {
+        scfsi_put_bits(w, 0, 3); scfsi_put_bits(w, 0, 1); scfsi_put_bits(w, 0, 1); /* (1,1) */
+        scfsi_put_bits(w, 1, 2); scfsi_put_bits(w, 0, 1);                          /* (0,1) */
+    } else
+    {
+        scfsi_put_bits(w, 1, 3); scfsi_put_bits(w, 0, 1);                          /* (1,0) */
+        scfsi_put_bits(w, 0, 3); scfsi_put_bits(w, 0, 1); scfsi_put_bits(w, 0, 1); /* (1,1) */
+    }
+}
+
+#define SCFSI_FRAME_BYTES 418 /* MPEG-1 L3, 128 kbps, 44.1 kHz, padding bit set */
+
+typedef struct
+{
+    int scfsi[2];       /* scfsi bits written to the side info, per channel */
+    int gr0_short_ch0;  /* granule 0 of channel 0 uses a short block */
+    int gr1_mask[2];    /* scf groups present in granule-1 main data (bit 3-g <-> group g) */
+    int gr1_scf_delta;  /* perturbation of granule-1 ch0 first scalefactor (negative control) */
+} scfsi_frame_cfg_t;
+
+static void scfsi_build_frame(uint8_t *f, const scfsi_frame_cfg_t *cfg)
+{
+    scfsi_bitw_t w;
+    int ch, gr, short_block, mask, part_23[2][2], start;
+    memset(f, 0, SCFSI_FRAME_BYTES);
+    f[0] = 0xff; f[1] = 0xfb; f[2] = 0x92; f[3] = 0x00; /* MPEG-1 L3 stereo, no CRC */
+    for (gr = 0; gr < 2; gr++)
+        for (ch = 0; ch < 2; ch++)
+        {
+            short_block = (0 == gr && 0 == ch) ? cfg->gr0_short_ch0 : 0;
+            mask = (0 == gr) ? 0xF : cfg->gr1_mask[ch];
+            part_23[gr][ch] = scfsi_coded_scf_bits(mask, short_block) + (0 == ch ? 8 : 9);
+        }
+    w.buf = f + 4; w.pos = 0;
+    scfsi_put_bits(&w, 0, 9); /* main_data_begin: main data starts in this frame */
+    scfsi_put_bits(&w, 0, 3); /* private_bits */
+    scfsi_put_bits(&w, (unsigned)cfg->scfsi[0], 4);
+    scfsi_put_bits(&w, (unsigned)cfg->scfsi[1], 4);
+    for (gr = 0; gr < 2; gr++)
+        for (ch = 0; ch < 2; ch++)
+            scfsi_put_side_info_granule(&w, (0 == gr && 0 == ch && cfg->gr0_short_ch0) ? 2 : 0, 0, part_23[gr][ch]);
+    SCFSI_CHECK(256 == w.pos); /* MPEG-1 stereo side info is exactly 32 bytes */
+    w.buf = f + 36; w.pos = 0;
+    for (gr = 0; gr < 2; gr++)
+        for (ch = 0; ch < 2; ch++)
+        {
+            short_block = (0 == gr && 0 == ch) ? cfg->gr0_short_ch0 : 0;
+            mask = (0 == gr) ? 0xF : cfg->gr1_mask[ch];
+            start = w.pos;
+            scfsi_put_main_data(&w, ch, mask, short_block, (1 == gr && 0 == ch) ? cfg->gr1_scf_delta : 0);
+            SCFSI_CHECK(part_23[gr][ch] == w.pos - start); /* side info matches main data */
+        }
+}
+
+static void scfsi_decode_frame(const uint8_t *frame, mp3d_sample_t *pcm)
+{
+    mp3dec_t dec;
+    mp3dec_frame_info_t info;
+    mp3dec_init(&dec);
+    memset(&info, 0, sizeof(info));
+    SCFSI_CHECK(1152 == mp3dec_decode_frame(&dec, frame, SCFSI_FRAME_BYTES, pcm, &info));
+    SCFSI_CHECK(2 == info.channels && 44100 == info.hz && 3 == info.layer);
+}
+
+static void self_test_scfsi(void)
+{
+    {
+        /* L3_read_scalefactors(): reuse and re-read pick the right source per
+           scfsi group and consume exactly the re-read groups' bits. */
+        uint8_t buf[8];
+        uint8_t scf[16], ist[8];
+        uint8_t sizes[4] = { 2, 3, 0, 2 }; /* group 2 has zero bit width */
+        uint8_t counts[4] = { 2, 2, 2, 2 };
+        static const uint8_t expect0[8] = { 1, 2, 5, 3, 0, 0, 0, 3 };
+        static const uint8_t expect1[8] = { 3, 0, 5, 3, 0, 0, 0, 3 };
+        bs_t bs;
+        scfsi_bitw_t w;
+
+        memset(buf, 0, sizeof(buf));
+        w.buf = buf; w.pos = 0;
+        /* granule 0: all four groups coded (14 bits) */
+        scfsi_put_bits(&w, 1, 2); scfsi_put_bits(&w, 2, 2); /* group 0 */
+        scfsi_put_bits(&w, 5, 3); scfsi_put_bits(&w, 3, 3); /* group 1 */
+        /* group 2 has zero bit width: nothing is written */
+        scfsi_put_bits(&w, 0, 2); scfsi_put_bits(&w, 3, 2); /* group 3 */
+        /* granule 1: only group 0 coded (4 bits) */
+        scfsi_put_bits(&w, 3, 2); scfsi_put_bits(&w, 0, 2);
+
+        bs_init(&bs, buf, sizeof(buf));
+        memset(ist, 0xAA, sizeof(ist));
+        memset(scf, 0xAA, sizeof(scf));
+
+        /* scfsi=0: everything is read from the stream and remembered */
+        L3_read_scalefactors(scf, ist, sizes, counts, &bs, 0);
+        SCFSI_CHECK(14 == bs.pos);
+        SCFSI_CHECK(0 == memcmp(scf, expect0, 8));
+        SCFSI_CHECK(0 == memcmp(ist, expect0, 8));
+        SCFSI_CHECK(0 == scf[8] && 0 == scf[9] && 0 == scf[10]); /* tail zeroed */
+
+        /* scfsi=0b0101: groups 1 and 3 are reused from granule 0 and cost no
+           bits; groups 0 and 2 are re-read (group 2 has zero width) */
+        L3_read_scalefactors(scf, ist, sizes, counts, &bs, 5);
+        SCFSI_CHECK(18 == bs.pos); /* only the 4 bits of group 0 were consumed */
+        SCFSI_CHECK(0 == memcmp(scf, expect1, 8));
+        SCFSI_CHECK(0 == memcmp(ist, expect1, 8));
+
+        /* scfsi=0b1111: everything reused, stream position untouched */
+        L3_read_scalefactors(scf, ist, sizes, counts, &bs, 15);
+        SCFSI_CHECK(18 == bs.pos);
+        SCFSI_CHECK(0 == memcmp(scf, expect1, 8));
+    }
+
+    {
+        /* ist_pos marks an all-ones scalefactor as -1 only on the MPEG-2
+           intensity-stereo path (negative scfsi); MPEG-1 keeps it literal */
+        uint8_t buf[1];
+        uint8_t scf[8], ist[2];
+        uint8_t sizes[4] = { 2, 0, 0, 0 };
+        uint8_t counts[4] = { 2, 0, 0, 0 };
+        bs_t bs;
+
+        buf[0] = 0xD0; /* "11","01": values 3 and 1 */
+        bs_init(&bs, buf, sizeof(buf));
+        memset(ist, 0, sizeof(ist));
+        L3_read_scalefactors(scf, ist, sizes, counts, &bs, -16);
+        SCFSI_CHECK(4 == bs.pos);
+        SCFSI_CHECK(3 == scf[0] && 1 == scf[1]);
+        SCFSI_CHECK(255 == ist[0] && 1 == ist[1]); /* 3 = all-ones in 2 bits */
+
+        bs.pos = 0;
+        memset(ist, 0, sizeof(ist));
+        L3_read_scalefactors(scf, ist, sizes, counts, &bs, 0);
+        SCFSI_CHECK(3 == ist[0] && 1 == ist[1]);
+    }
+
+    {
+        /* L3_read_side_info(): scfsi distribution to the second granule of
+           each channel, and the window-switching interaction */
+        static const uint8_t hdr_st[4]   = { 0xff, 0xfb, 0x92, 0x00 }; /* MPEG-1 L3 stereo */
+        static const uint8_t hdr_mono[4] = { 0xff, 0xfb, 0x90, 0xc0 }; /* MPEG-1 L3 mono */
+        static const struct { int block_type, mixed, scfsi_gr1, n_long, n_short; } wcases[] = {
+            { 0, 0, 0xF, 22, 0  }, /* long block: scfsi passes through */
+            { 1, 0, 0xF, 22, 0  }, /* start block: scfsi passes through */
+            { 2, 0, 0x0, 0,  39 }, /* short block: scfsi is voided */
+            { 2, 1, 0x0, 8,  30 }, /* mixed block: scfsi is voided */
+            { 3, 0, 0xF, 22, 0  }  /* stop block: scfsi passes through */
+        };
+        uint8_t buf[64];
+        L3_gr_info_t gr[4];
+        bs_t bs;
+        scfsi_bitw_t w;
+        int i, ret;
+
+        memset(buf, 0, sizeof(buf));
+        w.buf = buf; w.pos = 0;
+        scfsi_put_bits(&w, 7, 9);  /* main_data_begin */
+        scfsi_put_bits(&w, 0, 3);  /* private_bits */
+        scfsi_put_bits(&w, 5, 4);  /* scfsi[ch0] = 0b0101 */
+        scfsi_put_bits(&w, 10, 4); /* scfsi[ch1] = 0b1010 */
+        for (i = 0; i < 4; i++)
+            scfsi_put_side_info_granule(&w, 0, 0, 50 + i);
+        SCFSI_CHECK(256 == w.pos); /* 32-byte MPEG-1 stereo side info */
+        bs_init(&bs, buf, sizeof(buf));
+        memset(gr, 0, sizeof(gr));
+        ret = L3_read_side_info(&bs, gr, hdr_st);
+        SCFSI_CHECK(7 == ret);
+        /* scfsi is a second-granule-only mechanism: granule 0 always reads */
+        SCFSI_CHECK(0 == gr[0].scfsi && 0 == gr[1].scfsi);
+        SCFSI_CHECK(5 == gr[2].scfsi && 10 == gr[3].scfsi); /* per-channel values */
+        SCFSI_CHECK(50 == gr[0].part_23_length && 51 == gr[1].part_23_length);
+        SCFSI_CHECK(52 == gr[2].part_23_length && 53 == gr[3].part_23_length);
+        SCFSI_CHECK(22 == gr[0].n_long_sfb && 0 == gr[0].n_short_sfb);
+
+        for (i = 0; i < 5; i++)
+        {   /* a short/mixed block in granule 0 voids scfsi for that channel */
+            memset(buf, 0, sizeof(buf));
+            w.buf = buf; w.pos = 0;
+            scfsi_put_bits(&w, 0, 9);
+            scfsi_put_bits(&w, 0, 3);
+            scfsi_put_bits(&w, 0xF, 4); /* scfsi[ch0] */
+            scfsi_put_bits(&w, 0xF, 4); /* scfsi[ch1] */
+            scfsi_put_side_info_granule(&w, wcases[i].block_type, wcases[i].mixed, 8);
+            scfsi_put_side_info_granule(&w, 0, 0, 8); /* ch1 granule 0: long */
+            scfsi_put_side_info_granule(&w, 0, 0, 8);
+            scfsi_put_side_info_granule(&w, 0, 0, 8);
+            bs_init(&bs, buf, sizeof(buf));
+            memset(gr, 0, sizeof(gr));
+            ret = L3_read_side_info(&bs, gr, hdr_st);
+            SCFSI_CHECK(0 == ret);
+            SCFSI_CHECK(wcases[i].scfsi_gr1 == gr[2].scfsi); /* ch0 granule 1 */
+            SCFSI_CHECK(0xF == gr[3].scfsi);                 /* ch1 stays reusable */
+            SCFSI_CHECK(wcases[i].n_long == gr[0].n_long_sfb);
+            SCFSI_CHECK(wcases[i].n_short == gr[0].n_short_sfb);
+        }
+
+        memset(buf, 0, sizeof(buf));
+        w.buf = buf; w.pos = 0;
+        scfsi_put_bits(&w, 0, 9); /* main_data_begin */
+        scfsi_put_bits(&w, 0, 5); /* private_bits (mono) */
+        scfsi_put_bits(&w, 9, 4); /* scfsi = 0b1001 */
+        scfsi_put_side_info_granule(&w, 0, 0, 8);
+        scfsi_put_side_info_granule(&w, 0, 0, 8);
+        SCFSI_CHECK(136 == w.pos); /* 17-byte MPEG-1 mono side info */
+        bs_init(&bs, buf, sizeof(buf));
+        memset(gr, 0, sizeof(gr));
+        ret = L3_read_side_info(&bs, gr, hdr_mono);
+        SCFSI_CHECK(0 == ret);
+        SCFSI_CHECK(0 == gr[0].scfsi && 9 == gr[1].scfsi);
+    }
+
+    {
+        /* L3_decode_scalefactors(): two MPEG-1 granules of one channel, where
+           granule 1 reuses two scfsi groups and re-reads the other two */
+        static const uint8_t hdr[4] = { 0xff, 0xfb, 0x92, 0x00 };
+        static const int preamp[10] = { 1, 1, 1, 1, 2, 2, 3, 3, 3, 2 }; /* ISO pretab */
+        L3_gr_info_t gr;
+        uint8_t ist[39];
+        float scf0[40], scf1[40];
+        uint8_t buf[16];
+        bs_t bs;
+        scfsi_bitw_t w;
+        int i;
+        double got, expect;
+
+        memset(buf, 0, sizeof(buf));
+        w.buf = buf; w.pos = 0;
+        for (i = 0; i < 21; i++)
+            scfsi_put_bits(&w, (unsigned)scfsi_value(0, i), 2); /* granule 0: 21 scf */
+        for (i = 0; i < 6; i++)
+            scfsi_put_bits(&w, (unsigned)((i + 2) & 3), 2);     /* granule 1: group 0 */
+        for (i = 16; i < 21; i++)
+            scfsi_put_bits(&w, (unsigned)((i + 2) & 3), 2);     /* granule 1: group 3 */
+
+        memset(&gr, 0, sizeof(gr));
+        gr.scalefac_compress = 9; /* two bits per scalefactor in all four groups */
+        gr.global_gain = 208;
+        gr.n_long_sfb = 22;
+
+        bs_init(&bs, buf, sizeof(buf));
+        memset(ist, 0, sizeof(ist));
+        gr.scfsi = 0;
+        L3_decode_scalefactors(hdr, ist, &bs, &gr, scf0, 0);
+        SCFSI_CHECK(42 == bs.pos); /* 21 scalefactors x 2 bits */
+
+        gr.scfsi = 6; /* 0b0110: reuse groups 1,2; re-read groups 0,3 */
+        L3_decode_scalefactors(hdr, ist, &bs, &gr, scf1, 0);
+        SCFSI_CHECK(42 + 22 == bs.pos); /* only the 11 re-read scalefactors cost bits */
+
+        for (i = 6; i < 16; i++)
+            SCFSI_CHECK(scf1[i] == scf0[i]); /* reused groups: identical spectrum */
+        for (i = 0; i < 6; i++)
+            SCFSI_CHECK(scf1[i] != scf0[i]); /* re-read groups: new values */
+        for (i = 16; i < 21; i++)
+            SCFSI_CHECK(scf1[i] != scf0[i]);
+        /* ist_pos records the source granule of each group: re-read groups are
+           updated, reused groups still hold the granule 0 values */
+        for (i = 0; i < 6; i++)
+            SCFSI_CHECK(((i + 2) & 3) == ist[i]);
+        for (i = 6; i < 16; i++)
+            SCFSI_CHECK(scfsi_value(0, i) == ist[i]);
+        for (i = 16; i < 21; i++)
+            SCFSI_CHECK(((i + 2) & 3) == ist[i]);
+        /* one scalefactor step is sqrt(2) at scalefac_scale 0 (ISO 11172-3) */
+        got = (double)scf1[0]/(double)scf1[1]; /* iscf 2 vs 3 */
+        SCFSI_CHECK(fabs(got - sqrt(2.0)) < 1e-4);
+
+        /* granule-local adjustments apply on top of the reused scalefactors */
+        bs.pos = 0;
+        memset(ist, 0, sizeof(ist));
+        gr.scfsi = 0;
+        L3_decode_scalefactors(hdr, ist, &bs, &gr, scf0, 0);
+        gr.scfsi = 15;  /* reuse all four groups */
+        gr.preflag = 1; /* pretab is added to the reused values (sfb 11..20) */
+        L3_decode_scalefactors(hdr, ist, &bs, &gr, scf1, 0);
+        SCFSI_CHECK(42 == bs.pos); /* the reuse itself consumed no bits */
+        for (i = 0; i < 21; i++)
+        {
+            expect = (double)scf0[i];
+            if (i >= 11)
+                expect *= pow(2.0, -0.5*preamp[i - 11]);
+            SCFSI_CHECK(fabs((double)scf1[i] - expect) <= 1e-4*(expect + 1e-9));
+        }
+        /* scalefac_scale doubles the step of the reused scalefactors */
+        gr.preflag = 0;
+        gr.scalefac_scale = 1;
+        L3_decode_scalefactors(hdr, ist, &bs, &gr, scf1, 0);
+        for (i = 0; i < 21; i++)
+        {
+            expect = (double)scf0[i]*pow(2.0, -0.5*scfsi_value(0, i));
+            SCFSI_CHECK(fabs((double)scf1[i] - expect) <= 1e-4*(expect + 1e-9));
+        }
+    }
+
+    {
+        /* Full frames: scfsi reuse vs explicit retransmission must give
+           bit-identical PCM; local bit consumption and per-channel spectra
+           are both exercised by the different granule-1 layouts */
+        scfsi_frame_cfg_t cfg;
+        uint8_t frame[SCFSI_FRAME_BYTES];
+        mp3d_sample_t pcm_ref[MINIMP3_MAX_SAMPLES_PER_FRAME], pcm_dup[MINIMP3_MAX_SAMPLES_PER_FRAME];
+        mp3d_sample_t pcm_reuse[MINIMP3_MAX_SAMPLES_PER_FRAME], pcm_alt[MINIMP3_MAX_SAMPLES_PER_FRAME];
+        mp3d_sample_t pcm_short[MINIMP3_MAX_SAMPLES_PER_FRAME], pcm_short0[MINIMP3_MAX_SAMPLES_PER_FRAME];
+        int i, nonzero = 0;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.gr1_mask[0] = cfg.gr1_mask[1] = 0xF;
+
+        /* reference: granule 1 re-reads all scalefactors explicitly */
+        scfsi_build_frame(frame, &cfg);
+        scfsi_decode_frame(frame, pcm_ref);
+        scfsi_decode_frame(frame, pcm_dup);
+        SCFSI_CHECK(0 == memcmp(pcm_ref, pcm_dup, sizeof(pcm_ref))); /* deterministic */
+        for (i = 0; i < (int)(sizeof(pcm_ref)/sizeof(pcm_ref[0])); i++)
+            if (pcm_ref[i] != 0)
+                nonzero = 1;
+        SCFSI_CHECK(nonzero); /* the synthetic spectrum reaches non-silent PCM */
+
+        /* granule 1 reuses granule 0 scalefactors via scfsi (ch0: all groups,
+           ch1: groups 0 and 2), so its main data sits at correspondingly
+           earlier bit positions; the decoded PCM must be bit-identical */
+        cfg.scfsi[0] = 0xF; cfg.scfsi[1] = 0xA;
+        cfg.gr1_mask[0] = 0x0; cfg.gr1_mask[1] = 0x5;
+        scfsi_build_frame(frame, &cfg);
+        scfsi_decode_frame(frame, pcm_reuse);
+        SCFSI_CHECK(0 == memcmp(pcm_ref, pcm_reuse, sizeof(pcm_ref)));
+
+        /* negative control: the same frame with one granule-1 scalefactor
+           changed must change the PCM, so the equality above is not vacuous */
+        cfg.scfsi[0] = 0; cfg.scfsi[1] = 0;
+        cfg.gr1_mask[0] = 0xF; cfg.gr1_mask[1] = 0xF;
+        cfg.gr1_scf_delta = 1;
+        scfsi_build_frame(frame, &cfg);
+        scfsi_decode_frame(frame, pcm_alt);
+        SCFSI_CHECK(0 != memcmp(pcm_ref, pcm_alt, sizeof(pcm_ref)));
+
+        /* window organization change: a short block in granule 0 voids scfsi
+           for that channel, so granule 1 re-reads all scalefactors regardless
+           of the scfsi bits present in the side info */
+        cfg.gr1_scf_delta = 0;
+        cfg.gr0_short_ch0 = 1;
+        cfg.scfsi[0] = 0xF;
+        scfsi_build_frame(frame, &cfg);
+        scfsi_decode_frame(frame, pcm_short);
+        cfg.scfsi[0] = 0;
+        scfsi_build_frame(frame, &cfg);
+        scfsi_decode_frame(frame, pcm_short0);
+        SCFSI_CHECK(0 == memcmp(pcm_short, pcm_short0, sizeof(pcm_short)));
+        SCFSI_CHECK(0 != memcmp(pcm_ref, pcm_short, sizeof(pcm_ref))); /* short block really decoded */
+    }
+}
+#undef SCFSI_CHECK
+
 static int self_test(const char *input_file_name)
 {
     int ret, size = 0;
@@ -760,6 +1224,7 @@ static int self_test(const char *input_file_name)
     mp3dec_ex_close(&dec);
 
     fclose((FILE*)io.read_data);
+    self_test_scfsi();
     printf("passed\n");
     return 0;
 }
